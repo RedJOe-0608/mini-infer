@@ -228,6 +228,59 @@ is just a number, this `if` is what applies it.
 - The third limit, `max_num_seqs`, is not checked for running requests: they
   already have a seat. It is checked when admitting from `waiting`.
 
+### Preemption
+
+**Problem (deadlock):** running requests keep growing. If the cache fills up
+and every running request needs a new block, nobody can grow, nobody finishes,
+nobody frees blocks: stuck forever.
+
+```
+block_size 4, free_blocks = []
+A: 9 tokens, 8 computed, blocks [1,2]  -> needs a 3rd block
+B: 9 tokens, 8 computed, blocks [3,4]  -> needs a 3rd block
+C: 9 tokens, 8 computed, blocks [5,6]  -> needs a 3rd block
+```
+
+**Fix:** kick out the newest running request (the **victim**) to make room.
+It loses its K/V but keeps its `token_ids`; when it comes back it recomputes
+them (a prefill again) and continues exactly where it left off.
+
+```
+A: allocate fails -> preempt C (frees [5,6]) -> A gets block 5
+B: gets block 6
+C: waits at the front of `waiting`, bookmark 0, to do = 9
+```
+
+Why the **newest** (`running[-1]`): the oldest have waited longest and are
+often closest to finishing; nobody is kicked out for someone who arrived
+later; the newest has the least work to redo.
+
+| Name | Meaning |
+|---|---|
+| `victim` | the request being kicked out; always `running[-1]` |
+| `_preempt(victim)` | remove from `running`, `free` its blocks, reset `num_computed_tokens = 0`, put at the **front** of `waiting` (`appendleft`), set `preempted = True` |
+| `_allocate_or_preempt(req, n)` | keep preempting the newest until `allocate(req, n)` succeeds (`True`); if the victim is `req` itself, there is nobody left to kick out (`False`) |
+| `preempted` | was anyone kicked out this step? Reset to `False` at the start of every `schedule()`. If `True`, phase 2 is skipped |
+
+- In phase 1, `_allocate_or_preempt` returning `False` means `req` kicked
+  itself out; it was the newest left, so phase 1 stops (`break`).
+- Changing `running` during the `for` loop is safe here: we only remove from
+  the end (ahead of the loop), or remove the current request and `break`.
+
+**Why skip phase 2 after a preemption (thrashing):** memory is clearly full.
+Otherwise the victim could be let back in the same step with a small chunk,
+kicked out again next step, and so on, its work thrown away each time.
+
+```
+block_size 4, budget 5, A owns 4 blocks (needs a 5th), C owns 2, free = 0
+phase 1: preempt C (frees 2) -> A takes 1 -> 1 free, budget 4 left
+phase 2 without the rule: C n = min(to do, 4) = 4 -> 1 block -> back in
+next step: no free blocks, C is newest -> kicked out again ...
+```
+
+The victim does not wait forever: every request has a length limit, so
+running requests always finish eventually and free their blocks.
+
 ### `finish(req)`
 
 Cleanup when a request is done. Deciding *that* it is done (end token or

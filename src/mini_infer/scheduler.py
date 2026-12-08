@@ -22,6 +22,25 @@ class Scheduler:
 
         self.waiting: deque[Request] = deque()
         self.running : list[Request] = []
+        self.preempted = False
+
+    # remove the newest's request's kv, and free the kv blocks. then, add it to the start of the waiting queue, so its the first to get popped.
+    def _preempt(self, victim: Request) -> None:
+        self.running.remove(victim)
+        self.kv.free(victim)
+        victim.num_computed_tokens = 0
+        self.waiting.appendleft(victim)
+        self.preempted = True
+
+    def _allocate_or_preempt(self, req: Request, n: int) -> bool:
+        while not self.kv.allocate(req, n):
+            victim = self.running[-1]
+            self._preempt(victim)
+
+            if victim is req:
+                return False
+
+        return True
 
     def add(self, req: Request) -> None:
         self.waiting.append(req)
@@ -29,18 +48,18 @@ class Scheduler:
     def schedule(self) -> list[ScheduledRequest]:
         budget = self.max_num_batched_tokens
         batch: list[ScheduledRequest] = []
-
+        self.preempted = False
     
         for req in self.running:
             if budget == 0:
                 break
             n = min(req.num_tokens - req.num_computed_tokens, budget)
-            if not self.kv.allocate(req, n):
-                continue
+            if not self._allocate_or_preempt(req, n):
+                break
             batch.append(ScheduledRequest(req, n))
             budget -= n
 
-        while self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
+        while not self.preempted and self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
             req = self.waiting[0]
             n = min(req.num_tokens - req.num_computed_tokens, budget)
             if not self.kv.allocate(req,n):

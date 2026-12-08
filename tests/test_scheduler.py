@@ -138,6 +138,59 @@ def test_finish_while_waiting():
     assert list(sched.waiting) == []
 
 
+def running_request(sched, rid, num_tokens, num_computed):
+    """A request that is already running with num_computed tokens in the cache."""
+    req = Request(rid, [1] * num_tokens)
+    assert sched.kv.allocate(req, num_computed)
+    req.num_computed_tokens = num_computed
+    sched.running.append(req)
+    return req
+
+
+def test_preemption_breaks_deadlock():
+    # lesson example: 6 usable blocks, A/B/C each own 2 full blocks and need a 3rd
+    sched = make_scheduler(num_blocks=7, block_size=4)
+    a, b, c = (running_request(sched, rid, 9, 8) for rid in "ABC")
+    assert len(sched.kv.free_blocks) == 0
+
+    batch = sched.schedule()
+    assert plan(batch) == [("A", 1), ("B", 1)]
+    assert sched.running == [a, b]
+    assert list(sched.waiting) == [c]
+    # C keeps its tokens, loses its K/V
+    assert c.num_tokens == 9 and c.num_computed_tokens == 0 and c.block_ids == []
+
+
+def test_request_preempts_itself_when_it_is_the_newest():
+    sched = make_scheduler(num_blocks=3, block_size=4)  # 2 usable blocks
+    a = running_request(sched, "A", 9, 8)               # owns both, needs a 3rd
+    assert sched.schedule() == []
+    assert sched.running == [] and list(sched.waiting) == [a]
+
+
+def test_no_admission_in_a_step_with_preemption():
+    # thrash scenario: without the flag, C would be re-admitted with a 4-token chunk
+    sched = make_scheduler(num_blocks=7, block_size=4, max_num_batched_tokens=5)
+    a = running_request(sched, "A", 17, 16)  # owns 4 blocks, needs a 5th
+    c = running_request(sched, "C", 12, 8)   # owns 2 blocks, mid-prompt
+
+    batch = sched.schedule()
+    assert plan(batch) == [("A", 1)]
+    assert list(sched.waiting) == [c]
+    assert len(sched.kv.free_blocks) == 1  # a block is free, but C stays out this step
+
+
+def test_preempted_request_resumes_where_it_left_off():
+    sched = make_scheduler(num_blocks=7, block_size=4)
+    a, b, c = (running_request(sched, rid, 9, 8) for rid in "ABC")
+    fake_model_step(sched.schedule())  # C preempted
+    sched.finish(a)                    # frees 3 blocks
+
+    batch = sched.schedule()
+    assert plan(batch) == [("B", 1), ("C", 9)]  # C recomputes all 9 tokens
+    assert batch[1].produces_token              # and continues generating
+
+
 def test_trace_from_lesson():
     # budget 16, block size 4; A and B both cross a block boundary on this decode step
     sched = make_scheduler(block_size=4, max_num_batched_tokens=16)

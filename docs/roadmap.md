@@ -13,8 +13,8 @@ Status: ✅ done · ⏭ next · ⬜ not started
 | 2 | Paged blocks: `allocate` / `free` | `kv_cache.py` | ✅ |
 | 3 | Scheduler: continuous batching, prefill vs decode, `finish` | `scheduler.py` | ✅ |
 | 4 | Chunked prefill: splitting long prompts across steps | `scheduler.py` | ✅ |
-| 5 | Preemption: what to do when blocks run out | `scheduler.py` | ⏭ |
-| 6 | Prefix caching: ref counts, block hashes, LRU eviction | `kv_cache.py` | ⬜ |
+| 5 | Preemption: what to do when blocks run out | `scheduler.py` | ✅ |
+| 6 | Prefix caching: ref counts, block hashes, LRU eviction | `kv_cache.py` | ⏭ |
 
 ## Part 2: The model (torch + GPU)
 
