@@ -11,8 +11,9 @@ def make_scheduler(num_blocks=20, block_size=4, max_num_seqs=4, max_num_batched_
 def fake_model_step(batch, next_token=999):
     """What the engine will do after the model runs: move the bookmark, append a token."""
     for s in batch:
+        keep = s.produces_token  # must be read BEFORE the bookmark moves
         s.req.num_computed_tokens += s.num_new_tokens
-        if s.req.num_computed_tokens == s.req.num_tokens:
+        if keep:
             s.req.token_ids.append(next_token)
 
 
@@ -51,12 +52,57 @@ def test_seat_limit():
     assert [r.request_id for r in sched.waiting] == ["C"]
 
 
-def test_budget_blocks_big_prompt_and_keeps_fifo():
+def test_chunked_prefill_splits_big_prompt():
     sched = make_scheduler(max_num_batched_tokens=16)
-    sched.add(Request("big", [1] * 20))   # never fits a 16-token budget (no chunking yet)
-    sched.add(Request("small", [1, 2]))   # would fit, but must not jump the line
-    assert sched.schedule() == []
-    assert [r.request_id for r in sched.waiting] == ["big", "small"]
+    sched.add(Request("big", [1] * 20))
+    sched.add(Request("small", [1, 2]))
+
+    batch = sched.schedule()
+    assert plan(batch) == [("big", 16)]  # budget used up, small waits its turn
+    fake_model_step(batch)
+
+    batch = sched.schedule()
+    assert plan(batch) == [("big", 4), ("small", 2)]  # rest of the prompt, then small
+    fake_model_step(batch)
+
+    assert plan(sched.schedule()) == [("big", 1), ("small", 1)]  # both decoding
+
+
+def test_chunked_prefill_trace_from_lesson():
+    sched = make_scheduler(max_num_batched_tokens=16)
+    sched.add(Request("A", [1, 2]))
+    fake_model_step(sched.schedule())  # A now decoding
+    sched.add(Request("B", [1] * 30))
+
+    expected = [[("A", 1), ("B", 15)], [("A", 1), ("B", 15)], [("A", 1), ("B", 1)]]
+    for step in expected:
+        batch = sched.schedule()
+        assert plan(batch) == step
+        fake_model_step(batch)
+
+
+def test_only_the_last_chunk_produces_a_token():
+    sched = make_scheduler(max_num_batched_tokens=16)
+    sched.add(Request("B", [1] * 30))
+
+    batch = sched.schedule()
+    assert [s.produces_token for s in batch] == [False]  # 0-15 of 30: junk prediction
+    fake_model_step(batch)
+    assert sched.running[0].num_tokens == 30  # nothing appended mid-prompt
+
+    batch = sched.schedule()
+    assert [s.produces_token for s in batch] == [True]  # reaches the end
+    fake_model_step(batch)
+
+    assert [s.produces_token for s in sched.schedule()] == [True]  # decode always does
+
+
+def test_no_zero_token_admission_when_budget_is_spent():
+    sched = make_scheduler(max_num_batched_tokens=4)
+    sched.add(Request("A", [1] * 4))
+    sched.add(Request("B", [1, 2]))
+    assert plan(sched.schedule()) == [("A", 4)]
+    assert [r.request_id for r in sched.waiting] == ["B"]  # not admitted with n = 0
 
 
 def test_out_of_blocks_stops_admission_without_side_effects():

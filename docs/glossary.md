@@ -148,20 +148,54 @@ budget runs out first:
 One line of a step's plan: "run `req` for `num_new_tokens` tokens." A list of
 these is the **batch**.
 
+| Variable | Meaning | Example |
+|---|---|---|
+| `produces_token` | does this step reach the end of `token_ids`? Only then is the model's prediction a real next token: `num_computed_tokens + num_new_tokens == num_tokens` | prompt chunk 0-14 of 30: `False`; last chunk: `True`; decode: always `True` |
+
+Why a mid-prompt prediction is thrown away: (1) it may not match the user's
+real next prompt token, and (2) that token already exists in `token_ids`, so
+appending would stick a made-up token on the **end** of the prompt.
+
+**Ordering rule:** read `produces_token` **before** moving the bookmark. Once
+`num_computed_tokens` is increased, the formula counts those tokens twice.
+
 ### Inside `schedule()`
 
 | Variable | Meaning | Example |
 |---|---|---|
 | `budget` | tokens still allowed this step; starts at `max_num_batched_tokens`, shrinks as requests are added | `16` → `11` |
 | `batch` | the plan being built | `[ScheduledRequest(req-1, 5)]` |
-| `n` | this request's "to do" (`num_tokens - num_computed_tokens`); passed to `allocate` as `num_new_tokens` | `5` |
+| `n` | tokens this request runs this step: its "to do", capped by the budget: `min(num_tokens - num_computed_tokens, budget)`; passed to `allocate` as `num_new_tokens` | `5` |
+
+### Chunked prefill
+
+If a prompt does not fit in what is left of the budget, run as much as fits
+and the rest next step. The bookmark remembers how far we got, and the earlier
+tokens' K/V is already in the cache, so nothing is lost between chunks.
+
+```
+budget 16, A decoding, B arrives with a 30-token prompt:
+step 1:  A: 1   B: 15   (budget used up)   B's bookmark  0 -> 15
+step 2:  A: 1   B: 15                      B's bookmark 15 -> 30  (prompt done)
+step 3:  A: 1   B: 1    (B now decoding)
+```
+
+A gets a token every step and never freezes.
+
+- `if budget == 0: break` in phase 1: nobody else can run this step.
+- `budget > 0` in phase 2's `while`: otherwise `n = min(to_do, 0) = 0` and a
+  request would be admitted to run zero tokens, taking a seat for nothing.
 
 ### Two checks before a request runs
 
 ```python
-if n > budget or not self.kv.allocate(req, n):
+n = min(to_do, budget)          # budget check (built into n since chunked prefill)
+if not self.kv.allocate(req, n):  # blocks check
     continue
 ```
+
+(Before chunked prefill this was `if n > budget or not self.kv.allocate(req, n)`.
+Now `n` can never exceed the budget, so the budget check lives in the `min`.)
 
 A request runs only if it passes **both**:
 
