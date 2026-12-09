@@ -484,6 +484,51 @@ used). Recently freed prefixes survive longest, which is what we want.
 
 ---
 
+## 3c. `attention.py`: packing a batch for the GPU (concept 7)
+
+The scheduler returns a **list of requests**. The model needs **one flat
+batch of tokens**, plus enough information to keep the requests apart.
+`build_attention_metadata(batch, block_size)` builds that.
+
+Example used below (`block_size = 4`):
+
+```
+A: token_ids = [11, 12, 13]                  num_computed_tokens = 0  num_new_tokens = 3  block_ids = [7]
+B: token_ids = [21, 22, 23, 24, 25, 26]      num_computed_tokens = 5  num_new_tokens = 1  block_ids = [2, 9]
+```
+
+### `AttentionMetadata`
+
+| Variable | Meaning | Example | Why it exists |
+|---|---|---|---|
+| `input_ids` | the tokens to run this step, all requests one after another | `[11, 12, 13, 26]` | the model takes one tensor, not a list of requests |
+| `positions` | each token's position **inside its own request** | `[0, 1, 2, 5]` | RoPE (concept 9) needs the real position, not the index in `input_ids` |
+| `cu_seqlens_q` | where each request starts in `input_ids`; request `i` is `input_ids[cu_seqlens_q[i] : cu_seqlens_q[i+1]]`. `cu` = cumulative, `q` = query (the new tokens) | `[0, 3, 4]` | so A's tokens never attend to B's |
+| `slot_mapping` | for each token, the row of the cache where its K/V is written: `block * block_size + offset` | `[28, 29, 30, 37]` | the GPU code wants one number per token, not (block, offset) |
+
+### Inside `build_attention_metadata`
+
+| Variable | Meaning | Example (B) |
+|---|---|---|
+| `s` | one `ScheduledRequest` from the batch ("scheduled") | B's entry |
+| `start` | first position to run: `s.req.num_computed_tokens` | `5` |
+| `end` | one past the last position: `start + s.num_new_tokens` | `6` |
+| `pos` | one position in `range(start, end)` | `5` |
+| `block` | the block holding `pos`: `block_ids[pos // block_size]` | `block_ids[1]` = `9` |
+| `offset` | the row inside that block: `pos % block_size` | `1` |
+
+Slot of B's token: `9 * 4 + 1 = 37`.
+
+- `extend` (not `append`) for `input_ids` and `positions`: we add several
+  numbers and want the list to stay flat. `append` would put a list inside
+  the list.
+- `cu_seqlens_q` starts as `[0]`, and each request adds its count to the
+  last number: `[0]` -> `[0, 3]` -> `[0, 3, 4]`.
+- `block_ids` is always long enough, because the scheduler already called
+  `allocate` for these tokens.
+
+---
+
 ## 4. The whole example, start to finish
 
 ```
