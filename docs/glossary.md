@@ -81,6 +81,12 @@ If there are not enough free blocks it returns `False` and changes nothing.
 The request is done: put its `block_ids` back into `free_blocks` and empty
 its list.
 
+(Since prefix caching: for each block, `ref_count -= 1`, and only a block
+whose count reaches 0 goes back, appended to the **end** of `free_blocks`.
+Example: `free_blocks = [3, 4, 5]`, A owns `[1, 2]`, B shares block 1
+(`ref_count[1] = 2`). `free(A)` -> `ref_count[1] = 1`, `[0]` for block 2,
+`free_blocks = [3, 4, 5, 2]`. `free(B)` -> `free_blocks = [3, 4, 5, 2, 1]`.)
+
 ---
 
 ## 3. `scheduler.py`: who runs each step
@@ -302,6 +308,179 @@ finish()       -> gone                 (seat and blocks given back)
 This is **continuous batching**: as soon as `finish` frees a seat and blocks,
 the very next `schedule()` can admit someone from `waiting`. Nobody waits for
 a whole batch to end.
+
+---
+
+## 3b. Prefix caching (concept 6)
+
+**Idea:** if a new request starts with exactly the same tokens as something
+already in the cache, reuse those blocks instead of recomputing them. The
+request starts with its bookmark already moved forward.
+
+```
+block_size 4
+turn 1: prompt [11..18] (8 tokens) -> blocks [1, 2], replies, finishes
+turn 2: prompt = turn 1 conversation + new message (14 tokens)
+        tokens 0-7 match blocks 1, 2 exactly -> reuse them
+        block_ids = [1, 2], num_computed_tokens = 8, to do = 14 - 8 = 6
+        (instead of 14)
+```
+
+Four problems, four pieces (variables are added below as the code appears):
+
+| Piece | Problem it solves |
+|---|---|
+| **full blocks only** | a half-filled block can still change, so only full blocks are shared |
+| **block hash** | finding "is a block with these tokens already cached?" in one dictionary lookup. Key = previous block's hash + this block's tokens, because the same tokens after a different beginning have different K/V |
+| **ref count** | how many running requests use a block. A shared block is only free when the count reaches 0, so it is never overwritten while someone still reads it |
+| **LRU eviction** | a freed block (ref count 0) still holds valid K/V, so it stays findable. When a fresh block is needed, overwrite the one unused for the longest time ("least recently used") and forget its hash |
+
+| Variable | Meaning | Example | Why it exists |
+|---|---|---|---|
+| `ref_count` | list, one number per block: how many requests currently have this block in their `block_ids` | `[0, 2, 1, 0, 0, 0]` = block 1 used by 2 requests, block 2 by 1 | a block goes back to `free_blocks` only when its count reaches 0, so a shared block is never overwritten while someone still reads it |
+
+### `compute_block_hash(prev_hash, token_ids)`
+
+The key of one **full** block, used to look it up in a dictionary.
+`hash((prev_hash, tuple(token_ids)))`.
+
+| Variable | Meaning | Example |
+|---|---|---|
+| `prev_hash` | key of the block before this one; `None` for a request's first block | `None`, then `key_1` |
+| `token_ids` | the `block_size` tokens in this block | `[11, 12, 13, 14]` |
+
+Why chained: the same tokens after a different beginning have different K/V.
+
+```
+P: [11 12 13 14 | 15 16 17 18]   key_P1 = hash((None,   (11,12,13,14)))
+                                  key_P2 = hash((key_P1, (15,16,17,18)))
+Q: [21 22 23 24 | 11 12 13 14]   key_Q2 = hash((key_Q1, (11,12,13,14))) != key_P1
+```
+
+One key therefore stands for the **whole prefix** up to and including that
+block. `tuple(...)` because `hash()` refuses lists (they can change).
+Collision (two different prefixes, same number) is possible in theory but
+very unlikely with 64-bit hashes; accepted for now.
+
+### Where keys are stored
+
+A block gets a key only when it is **full and its K/V is written**:
+`num_computed_tokens // block_size` full blocks (bookmark, not `num_tokens`:
+the newest sampled token has no K/V yet). So keys are given right after the
+engine moves the bookmark.
+
+| Variable | Meaning | Example (5 tokens computed, `block_ids = [2, 4]`) | Why it exists |
+|---|---|---|---|
+| `req.block_hashes` | keys of the request's full blocks, in order | `[k0]` | which blocks already have keys; the last one is the next block's `prev_hash` |
+| `hash_to_block` | dictionary: key -> block number | `{k0: 2}` | the "is this prefix already cached?" lookup |
+| `block_hash` | list, one entry per block: its key or `None` | `block_hash[2] = k0`, `block_hash[4] = None` | reverse direction: when a block is overwritten, find and delete its dictionary entry |
+
+### `cache_full_blocks(req)`
+
+Called by the engine **right after moving the bookmark**. Gives a key to every
+block that became full since the last call, and records it in
+`hash_to_block` / `block_hash` so other requests can find it.
+
+| Variable | Meaning | Example (bookmark 11 -> 12, `block_size` 4) |
+|---|---|---|
+| `num_full` | full, computed blocks now: `num_computed_tokens // block_size` | `12 // 4 = 3` |
+| `len(req.block_hashes)` | blocks that already have a key = number of the first block without one | `2` |
+| `i` | which of the request's blocks is being keyed: `range(len(req.block_hashes), num_full)` | `range(2, 3)` -> `2` |
+| `start` | first token position of block `i`: `i * block_size` | `8` |
+| `tokens` | the tokens of block `i`: `token_ids[start : start + block_size]` | positions 8-11 |
+| `block` | the actual block number: `req.block_ids[i]` | `block_ids = [3, 7, 5]`, `i = 1` -> `7` |
+
+Starting at `len(req.block_hashes)` means each call continues where the last
+one stopped; no block is keyed twice.
+
+```
+bookmark  6: range(0, 1) -> block 0
+bookmark 10: range(1, 2) -> block 1
+bookmark 11: range(2, 2) -> nothing (block 2 not full)
+bookmark 12: range(2, 3) -> block 2
+```
+
+**Same key twice.** A and B arrive in the same step with the same prompt
+`[11 12 13 14]` (nothing cached yet), get blocks 3 and 9. Both get key 500:
+
+```
+hash_to_block = {500: 9}      (B's call replaced 3: one value per key)
+block_hash[3] = 500, block_hash[9] = 500
+```
+
+Not wrong: blocks 3 and 9 hold identical K/V. But when a block is overwritten
+(step 4), only delete `hash_to_block[key]` if it points at **that** block,
+otherwise overwriting block 3 would delete block 9's entry (and later
+overwriting block 9 would crash with `KeyError`).
+
+### `use_cached_prefix(req)`
+
+Called once when a new request is admitted, **before** its first `allocate`.
+Reuses cached blocks for the start of its prompt and moves its bookmark.
+
+```
+cache: hash_to_block = {500: 3, 700: 7}
+turn 2: [11 12 13 14 | 15 16 17 18 | 31 32 33 41 | 42 43]   14 tokens
+block 0 -> key 500 -> block 3   found
+block 1 -> key 700 -> block 7   found
+block 2 -> key 900 -> missing   stop
+result: block_ids = [3, 7], block_hashes = [500, 700], num_computed_tokens = 8
+```
+
+| Variable | Meaning | Example |
+|---|---|---|
+| `max_blocks` | blocks lookup may check: `(num_tokens - 1) // block_size` | 14 tokens -> `13 // 4 = 3` |
+| `prev_hash` | key of the previous found block (`None` at first) | `None`, `500`, `700` |
+| `block` | `hash_to_block.get(key)`: block number, or `None` if not cached | `3`, `7`, `None` |
+
+Three rules:
+
+1. **Stop at the first miss.** The bookmark is one number ("tokens 0 up to
+   here are done"), so it cannot skip a gap. Blocks 0, 1, 3 found, 2 missing,
+   17 tokens -> bookmark 8, to do 9.
+2. **Leave the last prompt token.** The model only predicts when it runs; if
+   to do were 0, there would be no reply. 8-token prompt fully cached ->
+   `(8 - 1) // 4 = 1` block, bookmark 4, to do 4. Only matters when the prompt
+   length is a multiple of `block_size`.
+3. **Count it, and take it out of `free_blocks` if needed.** `ref_count += 1`;
+   if it was 0 the block is in `free_blocks` and must be removed, or
+   `allocate` could hand it to someone else who overwrites it.
+
+The bookmark is `len(block_ids) * block_size` (tokens, not blocks): every
+reused block is full.
+
+### Eviction (in `allocate`)
+
+A freed block keeps its K/V and its key, so it can still be found. But when
+`allocate` pops it from `free_blocks` for a **new** request, that request
+writes different tokens into it, and the key would now point at wrong data.
+So, right after popping, `allocate` **evicts** the block: it forgets the old key.
+
+| Variable | Meaning | Example |
+|---|---|---|
+| `old_key` | `block_hash[block]`: the key the block held, or `None` | `500` |
+
+```
+before: block_hash[3] = 500, hash_to_block = {500: 3}
+allocate pops 3 -> old_key = 500 -> delete hash_to_block[500], block_hash[3] = None
+```
+
+Only delete `hash_to_block[old_key]` if it still equals this block (the
+"same key twice" case above: it may point at a copy that is still valid).
+
+**Which block gets evicted?** Freed blocks go to the **back** of
+`free_blocks`, `allocate` takes from the **front**. So the block freed
+longest ago is overwritten first: this is already **LRU** (least recently
+used). Recently freed prefixes survive longest, which is what we want.
+
+### Where the scheduler uses it
+
+| Where | What | Why |
+|---|---|---|
+| admission, before `n = ...` | `use_cached_prefix(req)` if `req.block_ids` is empty | `n` = `num_tokens - num_computed_tokens`, so the bookmark must move first. 14 tokens, 8 cached -> `n = 6` |
+| admission, `allocate` fails | `kv.free(req)`, bookmark 0, `block_hashes = []` | a waiting request must not hold blocks; the keys stay, so the next `schedule()` finds them again |
+| `_preempt` | also `block_hashes = []` | `block_hashes[i]` is the key of `block_ids[i]`; when `block_ids` is emptied, its keys must go too |
+| engine, after the bookmark moves | `cache_full_blocks(req)` | not written yet: comes with the engine (concept 12) |
 
 ---
 

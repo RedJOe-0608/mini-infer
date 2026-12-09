@@ -14,13 +14,13 @@ Status: ✅ done · ⏭ next · ⬜ not started
 | 3 | Scheduler: continuous batching, prefill vs decode, `finish` | `scheduler.py` | ✅ |
 | 4 | Chunked prefill: splitting long prompts across steps | `scheduler.py` | ✅ |
 | 5 | Preemption: what to do when blocks run out | `scheduler.py` | ✅ |
-| 6 | Prefix caching: ref counts, block hashes, LRU eviction | `kv_cache.py` | ⏭ |
+| 6 | Prefix caching: ref counts, block hashes, LRU eviction | `kv_cache.py`, `scheduler.py` | ✅ |
 
 ## Part 2: The model (torch + GPU)
 
 | # | Concept | File | Status |
 |---|---|---|---|
-| 7 | Attention metadata: packing many requests into one batch | `attention.py` | ⬜ |
+| 7 | Attention metadata: packing many requests into one batch | `attention.py` | ⏭ |
 | 8 | Paged attention: reading K/V through `block_ids` | `attention.py` | ⬜ |
 | 9 | The model: RMSNorm, RoPE, attention, MLP (Qwen3) | `model.py` | ⬜ |
 | 10 | Loading real weights, checked against Hugging Face | `loader.py` | ⬜ |

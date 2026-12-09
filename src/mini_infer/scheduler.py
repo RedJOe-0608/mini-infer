@@ -29,6 +29,7 @@ class Scheduler:
         self.running.remove(victim)
         self.kv.free(victim)
         victim.num_computed_tokens = 0
+        victim.block_hashes = []
         self.waiting.appendleft(victim)
         self.preempted = True
 
@@ -61,8 +62,13 @@ class Scheduler:
 
         while not self.preempted and self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
             req = self.waiting[0]
+            if not req.block_ids:
+                self.kv.use_cached_prefix(req)
             n = min(req.num_tokens - req.num_computed_tokens, budget)
             if not self.kv.allocate(req,n):
+                self.kv.free(req)
+                req.num_computed_tokens = 0
+                req.block_hashes = []
                 break
 
             self.waiting.popleft()

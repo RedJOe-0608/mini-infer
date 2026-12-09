@@ -5,7 +5,8 @@ class Request:
         self.token_ids = list(prompt_ids)   # prompt + every token generated so far
 
         self.num_computed_tokens = 0        # tokens whose K/V is already in the cache
-        self.block_ids: list[int] = []      # the list of block_ids a request ownst
+        self.block_ids: list[int] = []      # the list of block_ids a request owns
+        self.block_hashes: list[int] = []   # keys of this request's full blocks, in order
 
     @property
     def num_tokens(self) -> int:
