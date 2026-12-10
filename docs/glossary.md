@@ -823,6 +823,35 @@ Measured on the RTX 3050 laptop GPU (decode, 128 tokens per request):
 graph (3 padding entries), growing from width 4 to width 16, produce exactly
 the cache-free reference tokens.
 
+## 3i. `async_engine.py` and `server.py`: serving clients (concept 14)
+
+```
+HTTP request -> generate() -> command queue -> engine thread:
+                                                 add new requests / aborts
+                                                 engine.step()  (all running requests together)
+HTTP response <- per-request asyncio.Queue <---- StepOutput for each request
+```
+
+| Name | Meaning |
+|---|---|
+| `AsyncLLMEngine` | runs `LLMEngine` in a background thread; only that thread touches the engine |
+| command queue | `("add", ...)` / `("abort", id)` sent from the web server to the engine thread |
+| per-request `asyncio.Queue` | where the engine thread puts that request's `StepOutput`s (`call_soon_threadsafe`) |
+| `abort` | the client disconnected or a stop string was found: the request is removed and its blocks freed |
+| `/v1/completions` | text in, text out (OpenAI format) |
+| `/v1/chat/completions` | `messages` in; wrapped with the chat template; `enable_thinking` off by default |
+| `stream: true` | server-sent events: one `data: {json}` line per new piece of text, then `data: [DONE]` |
+| `stop` | strings that end the reply. Checked on the **text** (a stop string can span tokens); text that could be the start of one is held back |
+| `usage` | `prompt_tokens`, `completion_tokens`, `total_tokens` |
+
+**Why a thread:** the web server waits on many clients in one thread
+(asyncio). `step()` blocks for the GPU work; on that thread it would freeze
+every client. Requests that arrive during a step join the next step:
+continuous batching across clients.
+
+Run it: `mini-infer serve --port 8000`, then point any OpenAI client at
+`http://localhost:8000/v1`.
+
 ---
 
 ## 4. The whole example, start to finish

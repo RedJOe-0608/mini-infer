@@ -1,6 +1,7 @@
 """Command line entry point.
 
     mini-infer generate "What is paged attention?" "Write a haiku about GPUs"
+    mini-infer serve --port 8000        (OpenAI-compatible API at http://localhost:8000/v1)
 """
 
 import argparse
@@ -50,6 +51,17 @@ def cmd_generate(args: argparse.Namespace) -> None:
     print(f"\n[{len(results)} prompts, {num_tokens} tokens in {seconds:.2f}s = {num_tokens / seconds:.1f} tokens/s]")
 
 
+def cmd_serve(args: argparse.Namespace) -> None:
+    import uvicorn
+
+    from mini_infer.async_engine import AsyncLLMEngine
+    from mini_infer.engine import LLMEngine
+    from mini_infer.server import create_app
+
+    engine = AsyncLLMEngine(LLMEngine(engine_config(args)))
+    uvicorn.run(create_app(engine, args.model), host=args.host, port=args.port)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="mini-infer")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -63,6 +75,12 @@ def main() -> None:
     gen.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
     add_engine_args(gen)
     gen.set_defaults(func=cmd_generate)
+
+    serve = sub.add_parser("serve", help="run the OpenAI-compatible HTTP server")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    add_engine_args(serve)
+    serve.set_defaults(func=cmd_serve)
 
     args = parser.parse_args()
     args.func(args)

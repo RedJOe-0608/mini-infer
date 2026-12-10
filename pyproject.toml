@@ -8,10 +8,12 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.167.0",
     "huggingface-hub>=2.7.0",
     "safetensors>=0.8.0",
     "torch>=2.11.0",
     "transformers>=5.27.0",
+    "uvicorn>=0.56.0",
 ]
 
 [project.scripts]
@@ -23,6 +25,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
 ]
 
@@ -32,3 +35,5 @@ torch = { index = "pytorch-cu128" }
 [[tool.uv.index]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
+[tool.pytest.ini_options]
+pythonpath = ["tests"]
