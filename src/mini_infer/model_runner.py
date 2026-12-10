@@ -6,6 +6,24 @@
 It also owns the GPU memory: the model weights and the KV cache tensors.
 The scheduler / KVCacheManager only hand out block *numbers*; this is where
 those numbers point.
+
+CUDA graphs (decode only)
+-------------------------
+A decode step for a 0.6B model is about 2,000 small GPU kernels. Launching
+each one from Python costs more CPU time than the GPU needs to run it, so the
+GPU sits idle. A CUDA graph records the whole forward pass once and replays
+it with a single launch.
+
+A graph replays the exact same kernels on the exact same memory, so:
+- it is recorded for fixed batch sizes (1, 2, 4, 8, 16, ...); a batch of 5
+  runs in the size-8 graph with 3 padding entries (block 0, seq_len 1);
+- and for a few block-table widths (4, 16, 64, ... blocks): every request
+  reads the full width, so short requests use a narrow graph instead of
+  reading max_model_len tokens each;
+- inputs are copied into fixed "static" tensors before each replay, and the
+  output is read from a fixed tensor;
+- only pure-decode steps use graphs: their shapes depend only on the batch
+  size. Prefill steps change shape every time and run eagerly.
 """
 
 import math
@@ -39,8 +57,17 @@ class ModelRunner:
 
         # the most blocks one request can own: a full max_model_len sequence
         self.max_blocks_per_seq = math.ceil(config.max_model_len / self.block_size)
+        self.use_graphs = self.device.type == "cuda" and not config.enforce_eager
+        self.graph_sizes = [b for b in (1, 2, 4, 8, 16, 24, 32, 48, 64) if b < config.max_num_seqs]
+        self.graph_sizes.append(config.max_num_seqs)
+        self.graph_widths = [w for w in (4, 16, 64) if w < self.max_blocks_per_seq]
+        self.graph_widths.append(self.max_blocks_per_seq)
+
         self.num_blocks = config.num_gpu_blocks or self._count_kv_blocks()
         self.kv_caches = self._allocate_kv_cache(self.num_blocks)
+        self.graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}  # (batch size, table width) -> graph
+        if self.use_graphs:
+            self._capture_graphs()
 
     # ---------------------------------------------------------------- memory
 
@@ -66,6 +93,22 @@ class ModelRunner:
         pos = torch.arange(n, device=self.device)
         hidden = self.model(ids, pos, lambda layer, q, k, v: attend(q, k, v))
         self.model.compute_logits(hidden[-self.config.max_num_seqs:])
+        del hidden
+
+        # The biggest decode step: max_num_seqs requests, each reading
+        # max_blocks_per_seq blocks (the shape the CUDA graphs are recorded with).
+        # A one-block stand-in cache is enough: every table entry points at block 0.
+        b, c = self.config.max_num_seqs, self.model_config
+        stand_in = torch.zeros(1, self.block_size, c.num_key_value_heads, c.head_dim, dtype=self.dtype,
+                               device=self.device)
+        attn = DecodeAttention(
+            [(stand_in, stand_in)] * c.num_hidden_layers,
+            torch.zeros(b, dtype=torch.long, device=self.device),
+            torch.zeros(b, self.max_blocks_per_seq, dtype=torch.long, device=self.device),
+            torch.ones(b, dtype=torch.long, device=self.device),
+        )
+        self.model(torch.zeros(b, dtype=torch.long, device=self.device),
+                   torch.zeros(b, dtype=torch.long, device=self.device), attn)
         torch.cuda.synchronize()
 
         peak = torch.cuda.max_memory_allocated()
@@ -123,6 +166,10 @@ class ModelRunner:
         return self.model(ids, pos, PrefillAttention(self.kv_caches, meta, self.device))
 
     def _forward_decode(self, meta: AttentionMetadata) -> torch.Tensor:
+        n = len(meta.input_ids)
+        if self.use_graphs and n <= self.graph_sizes[-1] and max(len(t) for t in meta.block_tables) <= self.graph_widths[-1]:
+            return self._replay_graph(meta)
+
         # pad block tables to the same length with block 0 (masked out by seq_lens)
         width = max(len(t) for t in meta.block_tables)
         tables = [t + [0] * (width - len(t)) for t in meta.block_tables]
@@ -135,3 +182,56 @@ class ModelRunner:
         ids = torch.tensor(meta.input_ids, device=self.device)
         pos = torch.tensor(meta.positions, device=self.device)
         return self.model(ids, pos, attn)
+
+    # ---------------------------------------------------------------- CUDA graphs
+
+    @torch.inference_mode()
+    def _capture_graphs(self) -> None:
+        b, w = self.graph_sizes[-1], self.max_blocks_per_seq
+        # static tensors: every graph reads its inputs from (the front of) these
+        self.s_input_ids = torch.zeros(b, dtype=torch.long, device=self.device)
+        self.s_positions = torch.zeros(b, dtype=torch.long, device=self.device)
+        self.s_slot_mapping = torch.zeros(b, dtype=torch.long, device=self.device)  # slot 0 = null block
+        self.s_block_tables = torch.zeros(b, w, dtype=torch.long, device=self.device)
+        self.s_seq_lens = torch.ones(b, dtype=torch.long, device=self.device)
+        self.s_hidden = torch.zeros(b, self.model_config.hidden_size, dtype=self.dtype, device=self.device)
+
+        pool = None  # graphs never run at the same time, so they share one memory pool
+        for width in reversed(self.graph_widths):    # biggest first, so the pool is sized by it
+            for size in reversed(self.graph_sizes):
+                attn = DecodeAttention(self.kv_caches, self.s_slot_mapping[:size],
+                                       self.s_block_tables[:size, :width], self.s_seq_lens[:size])
+
+                def run(size=size, attn=attn):
+                    self.s_hidden[:size] = self.model(self.s_input_ids[:size], self.s_positions[:size], attn)
+
+                run()  # warm-up outside the graph (lazy initialization, kernel selection)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool):
+                    run()
+                pool = graph.pool()
+                self.graphs[(size, width)] = graph
+        torch.cuda.synchronize()
+
+    def _replay_graph(self, meta: AttentionMetadata) -> torch.Tensor:
+        n = len(meta.input_ids)
+        width = max(len(t) for t in meta.block_tables)
+        size = next(s for s in self.graph_sizes if s >= n)
+        graph_width = next(w for w in self.graph_widths if w >= width)
+
+        # Fill the static inputs. Entries n..size-1 are padding: token 0 at
+        # position 0, written to slot 0 (the null block), reading 1 token of block 0.
+        def fill(static: torch.Tensor, values: list[int], pad: int) -> None:
+            static[:size] = pad
+            static[:n] = torch.tensor(values, dtype=torch.long).to(self.device, non_blocking=True)
+
+        fill(self.s_input_ids, meta.input_ids, 0)
+        fill(self.s_positions, meta.positions, 0)
+        fill(self.s_slot_mapping, meta.slot_mapping, 0)
+        fill(self.s_seq_lens, meta.seq_lens, 1)
+        self.s_block_tables[:size] = 0
+        tables = [t + [0] * (width - len(t)) for t in meta.block_tables]
+        self.s_block_tables[:n, :width] = torch.tensor(tables, dtype=torch.long).to(self.device, non_blocking=True)
+
+        self.graphs[(size, graph_width)].replay()
+        return self.s_hidden[:n]

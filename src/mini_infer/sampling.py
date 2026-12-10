@@ -35,16 +35,24 @@ def sample(logits: torch.Tensor, temperatures: torch.Tensor, top_ks: torch.Tenso
     returns:      [N]         chosen token ids
     """
     greedy = logits.argmax(dim=-1)
+    if bool((temperatures == 0).all()):
+        return greedy  # nothing to draw
 
     # temperature 0 would divide by zero; those rows use `greedy` below anyway
     logits = logits / temperatures.clamp(min=1e-5)[:, None]
 
     # Sort each row from most to least likely. top-k and top-p are both
     # "keep a prefix of this sorted list", so one sort serves both.
-    sorted_logits, sorted_ids = logits.sort(dim=-1, descending=True)
-    rank = torch.arange(logits.shape[-1], device=logits.device)[None, :]  # [1, vocab]: 0, 1, 2, ...
+    # Sorting all 151,936 scores is slow; when every row has a top_k, only
+    # the best max(top_k) can ever be kept, so only those are sorted (topk).
+    vocab = logits.shape[-1]
+    if bool((top_ks > 0).all()):
+        sorted_logits, sorted_ids = logits.topk(min(int(top_ks.max()), vocab), dim=-1)
+    else:
+        sorted_logits, sorted_ids = logits.sort(dim=-1, descending=True)
+    rank = torch.arange(sorted_logits.shape[-1], device=logits.device)[None, :]  # [1, kept]: 0, 1, 2, ...
 
-    k = torch.where(top_ks > 0, top_ks, logits.shape[-1])                  # 0 -> keep all
+    k = torch.where(top_ks > 0, top_ks, vocab)                             # 0 -> keep all
     sorted_logits = sorted_logits.masked_fill(rank >= k[:, None], -torch.inf)
 
     probs = sorted_logits.softmax(dim=-1)

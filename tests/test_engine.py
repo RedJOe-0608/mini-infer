@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from mini_infer.attention import attend
@@ -26,8 +27,10 @@ def cpu_engine(model, num_blocks, max_num_batched_tokens, max_num_seqs=4):
 def naive_greedy(model, prompt, max_tokens):
     """No cache, no batching: recompute the whole sequence for every new token."""
     ids = list(prompt)
+    device = model.lm_head.weight.device
     for _ in range(max_tokens):
-        hidden = model(torch.tensor(ids), torch.arange(len(ids)), lambda layer, q, k, v: attend(q, k, v))
+        hidden = model(torch.tensor(ids, device=device), torch.arange(len(ids), device=device),
+                       lambda layer, q, k, v: attend(q, k, v))
         ids.append(model.compute_logits(hidden[-1:]).argmax(-1).item())
     return ids[len(prompt):]
 
@@ -80,3 +83,19 @@ def test_stop_token_ends_generation():
     out = engine.generate([PROMPTS[2]], SamplingParams(temperature=0.0, max_tokens=12, stop_token_ids=[stop]))[0]
     assert out.output_ids == expected[: expected.index(stop) + 1]
     assert out.finish_reason == "stop"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_cuda_graphs_give_the_same_tokens_as_eager():
+    """5 requests run in the size-8 graph (3 padding entries) and grow from 1 to
+    7 blocks, moving from the width-4 graph to the width-16 graph on the way."""
+    model = tiny_model().cuda()
+    params = SamplingParams(temperature=0.0, max_tokens=20)
+    prompts = PROMPTS + [[7, 8, 9]]
+    expected = [naive_greedy(model, p, 20) for p in prompts]
+
+    config = EngineConfig(device="cuda", dtype="float32", block_size=4, num_gpu_blocks=64, max_num_seqs=8,
+                          max_num_batched_tokens=64, max_model_len=64)
+    engine = LLMEngine(config, model=model)
+    assert engine.runner.graphs  # captured
+    assert [r.output_ids for r in engine.generate(prompts, params)] == expected

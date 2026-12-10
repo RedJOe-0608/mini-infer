@@ -736,7 +736,10 @@ Example with probabilities `[0.64, 0.24, 0.09, 0.03, 0.01]`:
 - `top_p = 0.8` -> token 0 (0.64) is not enough, 0.64 + 0.24 = 0.88 is -> tokens 0, 1
 
 One sort per row serves both filters: both keep a **prefix** of the sorted
-list. The draw uses `argmax(probs / random_exponential_noise)`, which picks
+list. When every request has a `top_k`, only the best `max(top_k)` scores
+are sorted (`topk`) instead of all 151,936; an all-greedy batch skips
+sorting entirely. (Sorting the full vocabulary took 65 of 105 ms per step at
+batch 16.) The draw uses `argmax(probs / random_exponential_noise)`, which picks
 each token with probability `probs[i]`, without waiting for the GPU.
 
 All requests are sampled together, each row with its own settings.
@@ -781,6 +784,44 @@ budget (3 preemptions, 7 mid-prompt chunks, 12 prompt tokens reused from the
 prefix cache), every output equals a naive loop that recomputes the whole
 sequence with no cache. On the GPU in float32, outputs match Hugging Face's
 greedy `generate` token for token.
+
+## 3h. CUDA graphs (concept 13, `model_runner.py`)
+
+**The problem:** one decode step of Qwen3-0.6B is ~2,000 small GPU kernels.
+Launching each from Python costs ~40 us on Windows, so the CPU needs ~80 ms
+to launch work the GPU finishes in ~12 ms. The GPU waits.
+
+**The fix:** record the whole decode forward pass once as a **CUDA graph**,
+then replay it with one launch each step.
+
+A graph replays the same kernels on the same memory, so:
+
+| Name | Meaning | Example |
+|---|---|---|
+| `graph_sizes` | batch sizes a graph is recorded for; a batch of 5 runs in the size-8 graph | `[1, 2, 4, 8, 16]` |
+| `graph_widths` | block-table widths recorded; short requests use a narrow graph so they don't read `max_model_len` tokens each | `[4, 16, 64, 128]` blocks |
+| `graphs[(size, width)]` | one recorded graph per pair | `(8, 4)` |
+| static tensors (`s_input_ids`, `s_positions`, `s_slot_mapping`, `s_block_tables`, `s_seq_lens`) | fixed tensors the graphs read; each step copies this step's values into them before `replay()` | |
+| `s_hidden` | fixed tensor the graphs write their output into | |
+| padding entry | unused places in the batch: token 0, position 0, writes to slot 0 (the **null block 0**), reads 1 token | batch 5 in graph 8: 3 padding entries |
+| memory pool | all graphs share one: they never run at the same time | |
+| `enforce_eager` | `True` = never use graphs | |
+
+Only **pure-decode** steps use graphs (`DecodeAttention`: shapes depend only
+on batch size and width). Prefill steps change shape every time and run
+eagerly (`PrefillAttention`).
+
+Measured on the RTX 3050 laptop GPU (decode, 128 tokens per request):
+
+| batch | eager | CUDA graphs |
+|---|---|---|
+| 1 | 6.5 tok/s | 67 tok/s |
+| 8 | 50 tok/s | 338 tok/s |
+| 16 | 96 tok/s | 468 tok/s |
+
+**Checked** (`tests/test_engine.py`): with graphs, 5 requests in the size-8
+graph (3 padding entries), growing from width 4 to width 16, produce exactly
+the cache-free reference tokens.
 
 ---
 
