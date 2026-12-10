@@ -30,8 +30,8 @@ Status: ✅ done · ⏭ next · ⬜ not started
 
 | # | Concept | File | Status |
 |---|---|---|---|
-| 12 | Model runner and engine loop: **first real text generated** | `model_runner.py`, `engine.py` | ⏭ |
-| 13 | CUDA graphs for faster decode | `model_runner.py` | ⬜ |
+| 12 | Model runner and engine loop: **first real text generated** | `model_runner.py`, `engine.py` | ✅ |
+| 13 | CUDA graphs for faster decode | `model_runner.py` | ⏭ |
 | 14 | Async engine and OpenAI-compatible server | `async_engine.py`, `server.py` | ⬜ |
 | 15 | Benchmark against Hugging Face `generate` | `benchmarks/` | ⬜ |
 

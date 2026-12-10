@@ -741,6 +741,47 @@ each token with probability `probs[i]`, without waiting for the GPU.
 
 All requests are sampled together, each row with its own settings.
 
+## 3g. `model_runner.py` and `engine.py`: the loop (concept 12)
+
+```
+engine.add_request(prompt)       -> scheduler.waiting
+
+engine.step():
+    batch  = scheduler.schedule()        who runs, how many tokens each
+    tokens = runner.execute(batch)       metadata -> model -> logits of last tokens -> sample
+    for each request in batch:
+        num_computed_tokens += num_new_tokens     (move the bookmark)
+        kv.cache_full_blocks(req)                 (prefix caching keys)
+        append token; finished? -> scheduler.finish(req)   (frees its blocks)
+
+engine.generate(prompts) = add all, then step() until none are left
+```
+
+| Name | Meaning | Example |
+|---|---|---|
+| `ModelRunner` | owns the model and the KV cache tensors; runs one batch | |
+| `num_blocks` | how many KV blocks fit: GPU memory left after weights + the biggest forward pass, divided by `bytes_per_block` | Qwen3-0.6B, 4 GB GPU: ~1,000 |
+| `bytes_per_block` | `2 (K,V) x layers x kv_heads x head_dim x 2 bytes x block_size` | `2*28*8*128*2*16` = 1.75 MB |
+| `kv_caches` | one `(k_cache, v_cache)` pair per layer, all views of one big tensor | 28 pairs |
+| `producing` | the requests whose last new token predicts a real next token (`produces_token`) | A/B: both |
+| `last` | index in the packed batch of each producing request's last new token: `cu_seqlens_q[i+1] - 1` | A/B: `[2, 3]` |
+| `LLMEngine` | scheduler + KV block manager + runner + tokenizer | |
+| `eos_token_ids` | tokens that end a reply (from `generation_config.json`) | `<|im_end|>` 151645, `<|endoftext|>` 151643 |
+| `finish_reason` | `"stop"`: an end token; `"length"`: hit `max_tokens` | |
+| `StepOutput` | one request's result from one `step()`: new token, new text, finished? | |
+| `IncrementalDetokenizer` | sends only the new text each step; waits while a character is split over tokens (`"\ufffd"`) | |
+| chat template | wraps the prompt as a chat turn so the model answers instead of continuing it | `mini-infer generate "..."` |
+
+**Decode or prefill path:** if every request in the batch has exactly 1 new
+token, the runner uses `DecodeAttention` (vectorized), otherwise
+`PrefillAttention` (loop over requests).
+
+**Checked** (`tests/test_engine.py`): with only 14 blocks and an 8-token
+budget (3 preemptions, 7 mid-prompt chunks, 12 prompt tokens reused from the
+prefix cache), every output equals a naive loop that recomputes the whole
+sequence with no cache. On the GPU in float32, outputs match Hugging Face's
+greedy `generate` token for token.
+
 ---
 
 ## 4. The whole example, start to finish
