@@ -505,6 +505,18 @@ B: token_ids = [21, 22, 23, 24, 25, 26]      num_computed_tokens = 5  num_new_to
 | `positions` | each token's position **inside its own request** | `[0, 1, 2, 5]` | RoPE (concept 9) needs the real position, not the index in `input_ids` |
 | `cu_seqlens_q` | where each request starts in `input_ids`; request `i` is `input_ids[cu_seqlens_q[i] : cu_seqlens_q[i+1]]`. `cu` = cumulative, `q` = query (the new tokens) | `[0, 3, 4]` | so A's tokens never attend to B's |
 | `slot_mapping` | for each token, the row of the cache where its K/V is written: `block * block_size + offset` | `[28, 29, 30, 37]` | the GPU code wants one number per token, not (block, offset) |
+| `seq_lens` | **per request**: how many tokens to read from the cache, old + new: `num_computed_tokens + num_new_tokens` (= `end`) | `[3, 6]` | attention must see every earlier token, most of them computed in earlier steps |
+| `block_tables` | **per request**: its `block_ids` | `[[7], [2, 9]]` | to find where those tokens' K/V is stored |
+
+`input_ids`, `positions`, `slot_mapping` have one entry **per token**;
+`seq_lens`, `block_tables` have one entry **per request** (`cu_seqlens_q` has
+one more than the number of requests).
+
+**Write, then read** (concept 8). In every layer: compute K/V for the new
+tokens -> write them to `slot_mapping` -> read `seq_lens[i]` tokens of request
+`i` through `block_tables[i]`. Because the write comes first, `seq_lens`
+includes the new tokens. Each token reads only up to its own position
+(**causal**): A's position 1 reads slots 28, 29, not 30.
 
 ### Inside `build_attention_metadata`
 
@@ -526,6 +538,98 @@ Slot of B's token: `9 * 4 + 1 = 37`.
   last number: `[0]` -> `[0, 3]` -> `[0, 3, 4]`.
 - `block_ids` is always long enough, because the scheduler already called
   `allocate` for these tokens.
+
+### `write_kv`: putting new K/V into the cache (concept 8)
+
+| Variable | Meaning | Example |
+|---|---|---|
+| `k_cache`, `v_cache` | one pair per layer, shape `[num_blocks, block_size, num_kv_heads, head_dim]`; holds K (or V) of every token ever computed | `[3, 2, 1, 2]` |
+| `num_kv_heads` | how many K/V heads; each token has one K vector per head | Qwen3-0.6B: `8`; tests: `1` |
+| `head_dim` | how many numbers in each of those vectors | Qwen3-0.6B: `128`; tests: `2` |
+| `k`, `v` | K (or V) of this step's new tokens, packed like `input_ids`: shape `[num_tokens, num_kv_heads, head_dim]` | `[[[1,1]], [[2,2]], [[3,3]]]` |
+| `slot_mapping` (tensor) | same numbers as in the metadata, as a `torch.tensor` | `tensor([4, 5, 0])` |
+
+**Slot vs row.** A **slot** is a fixed place in the whole cache:
+`block * block_size + offset` (slot 37 is always block 9, offset 1). A
+**row** is an index in whatever tensor you are holding. In `write_kv`'s
+flat view of the whole cache, row = slot. In `get_kv`, after picking B's
+blocks `[2, 9]`, rows restart at 0: row 5 is slot 37, and row = B's position.
+
+**Shapes rule:** each index removes the first remaining dimension.
+`k_cache[2]` -> one block `[2, 1, 2]`; `k_cache[2, 1]` -> one slot `[1, 2]`;
+`k_cache[5]` -> `IndexError` (there are only 3 blocks).
+
+**Why `view(-1, num_kv_heads, head_dim)`:** it shows the same memory as
+`[num_blocks * block_size, num_kv_heads, head_dim]` = `[6, 1, 2]`, one row
+per slot. Then one number from `slot_mapping` picks one slot: `flat[5]` is
+the same slot as `k_cache[2, 1]`. Nothing is copied.
+
+**`flat[slot_mapping] = k`** is the loop
+`for i in range(len(slot_mapping)): flat[slot_mapping[i]] = k[i]`, done in
+one GPU operation. With `slot_mapping = [4, 5, 0]`: row 4 = `k[0]`,
+row 5 = `k[1]`, row 0 = `k[2]`.
+
+### `get_kv`: reading one request's K/V out of the cache (concept 8)
+
+| Variable | Meaning | Example (B) |
+|---|---|---|
+| `block_table` | **one request's** entry of `block_tables`: its `block_ids`, in position order | `block_tables[1]` = `[2, 9]` |
+| `seq_len` | **one request's** entry of `seq_lens`: how many of its tokens are in the cache (old + new) | `seq_lens[1]` = `6` |
+
+Shapes for B (`k_cache` = `[10, 4, h, d]`):
+
+1. `k_cache[block_table]` -> `[2, 4, h, d]`: block 2, then block 9
+2. `.view(-1, h, d)` -> `[8, h, d]`: row = position (0..7)
+3. `[:seq_len]` -> `[6, h, d]`: drops rows 6, 7 (slots 38, 39, not filled yet)
+
+### `attend`: attention for one request (concept 8)
+
+Example: request C, positions 2-5 run this step, 0-1 were computed before.
+Qwen3-0.6B sizes: 16 Q heads, 8 K/V heads, `head_dim` 128.
+
+| Variable | Meaning | Example (C) |
+|---|---|---|
+| `q` | queries of this request's **new** tokens only | `[n, 16, 128]` = `[4, 16, 128]`; `q[0]` is position 2 |
+| `k`, `v` | keys / values of **all** its tokens (from `get_kv`) | `[L, 8, 128]` = `[6, 8, 128]`; `k[0]` is position 0 |
+| `n` | number of new tokens: `q.shape[0]` | `4` |
+| `L` | number of all tokens: `k.shape[0]` (= `seq_len`) | `6` |
+| `q_pos` | real position of each `q[i]`: `L - n .. L - 1` | `[2, 3, 4, 5]` |
+| `k_pos` | real position of each `k[j]`: `0 .. L - 1` | `[0, 1, 2, 3, 4, 5]` |
+| `mask` | `mask[i][j]`: may `q[i]` look at `k[j]`? (`q_pos[i] >= k_pos[j]`) | `[4, 6]`, first entry `[T, T, T, F, F, F]` |
+| `group` | Q heads per K/V head (grouped-query attention) | `16 // 8 = 2` |
+| `scores` | each new token vs each cached token, per head | `[16, 4, 6]` |
+| `out` | attention result, same shape as `q` | `[4, 16, 128]` |
+
+**Why the mask is shifted:** in `q`, index != position (`q[0]` is
+position 2); in `k`, index = position. Comparing real positions, not
+indexes, makes prefill (A), decode (B) and chunks (C) all correct. The
+textbook triangle (`is_causal=True`) assumes `q[0]` is position 0, and for
+B would let the decode token see only position 0.
+
+**Broadcasting:** `q_pos[:, None]` is `[n, 1]`, `k_pos[None, :]` is
+`[1, L]`; comparing them stretches both to `[n, L]` and compares every pair.
+
+### `paged_attention`: one layer, whole batch (concept 8)
+
+Called **inside every layer** of the forward pass (Qwen3-0.6B: 28 layers,
+each with its own `k_cache`/`v_cache`). `meta` is built once per step and
+is the same for all layers.
+
+| Variable | Meaning | Example (A/B batch) |
+|---|---|---|
+| `q` | queries of this step's new tokens, all requests packed | `[qA0, qA1, qA2, qB5]` |
+| `k_new`, `v_new` | keys / values of the same new tokens; **not in the cache yet** | `[kA0, kA1, kA2, kB5]` |
+| `start`, `end` | request `i`'s new tokens in `q`: `cu_seqlens_q[i]`, `cu_seqlens_q[i+1]` | A: `0, 3`; B: `3, 4` |
+| `k`, `v` | **all** of request `i`'s keys / values, read from the cache | B: `[kB0 .. kB5]` |
+| `outputs` | one `attend` result per request | `[[oA0, oA1, oA2], [oB5]]` |
+
+Steps:
+1. **write** `k_new`, `v_new` to `slot_mapping` (once, whole batch)
+2. **for each request**: `q[start:end]` -> `get_kv(block_tables[i], seq_lens[i])` -> `attend`
+3. **join** with `torch.cat`: `[oA0, oA1, oA2, oB5]`, same order as `q`
+
+`k_new` goes **into** the cache; `k` comes **out of** it. Writing first is
+why B's `k` already includes `kB5`.
 
 ---
 
