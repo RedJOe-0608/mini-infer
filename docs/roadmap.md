@@ -24,13 +24,13 @@ Status: ✅ done · ⏭ next · ⬜ not started
 | 8 | Paged attention: reading K/V through `block_ids` | `attention.py` | ✅ |
 | 9 | The model: RMSNorm, RoPE, attention, MLP (Qwen3) | `model.py` | ✅ |
 | 10 | Loading real weights, checked against Hugging Face | `loader.py` | ✅ |
-| 11 | Sampling: greedy, temperature, top-k / top-p | `sampling.py` | ⏭ |
+| 11 | Sampling: greedy, temperature, top-k / top-p | `sampling.py` | ✅ |
 
 ## Part 3: Running it
 
 | # | Concept | File | Status |
 |---|---|---|---|
-| 12 | Model runner and engine loop: **first real text generated** | `model_runner.py`, `engine.py` | ⬜ |
+| 12 | Model runner and engine loop: **first real text generated** | `model_runner.py`, `engine.py` | ⏭ |
 | 13 | CUDA graphs for faster decode | `model_runner.py` | ⬜ |
 | 14 | Async engine and OpenAI-compatible server | `async_engine.py`, `server.py` | ⬜ |
 | 15 | Benchmark against Hugging Face `generate` | `benchmarks/` | ⬜ |

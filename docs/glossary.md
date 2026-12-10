@@ -716,6 +716,31 @@ Inside `self_attn`: `q_proj, k_proj, v_proj` -> `q_norm, k_norm` -> RoPE ->
 prompt, every position's logits equal `transformers`' in float32 (within
 0.001). In bf16 on the GPU, the predicted tokens match.
 
+## 3f. `sampling.py`: picking the next token (concept 11)
+
+```
+logits / temperature -> keep top_k best -> keep best until probs add up to top_p -> draw one
+```
+
+| Name | Meaning | Example |
+|---|---|---|
+| `SamplingParams` | per-request settings (below) plus `max_tokens`, `stop_token_ids`, `ignore_eos` | |
+| `temperature` | divides the logits. `0` = greedy (always the best token); `< 1` sharper; `> 1` flatter | Qwen3 default `0.6` |
+| `top_k` | keep only the k most likely tokens (`0` = off) | `20` |
+| `top_p` | keep the most likely tokens until their probabilities add up to `top_p` (`1` = off) | `0.95` |
+| `max_tokens` | stop after this many generated tokens | `256` |
+| `ignore_eos` | do not stop at end-of-sequence (benchmarks use it for fixed lengths) | |
+
+Example with probabilities `[0.64, 0.24, 0.09, 0.03, 0.01]`:
+- `top_k = 2` -> only tokens 0, 1 can be drawn
+- `top_p = 0.8` -> token 0 (0.64) is not enough, 0.64 + 0.24 = 0.88 is -> tokens 0, 1
+
+One sort per row serves both filters: both keep a **prefix** of the sorted
+list. The draw uses `argmax(probs / random_exponential_noise)`, which picks
+each token with probability `probs[i]`, without waiting for the GPU.
+
+All requests are sampled together, each row with its own settings.
+
 ---
 
 ## 4. The whole example, start to finish
