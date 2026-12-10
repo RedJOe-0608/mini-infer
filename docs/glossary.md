@@ -697,6 +697,25 @@ Inside `self_attn`: `q_proj, k_proj, v_proj` -> `q_norm, k_norm` -> RoPE ->
 - `seq_lens`: `[B]`; positions `>= seq_len` are masked out.
 - Fixed shapes mean the same CUDA graph can be replayed every step (concept 13).
 
+## 3e. `loader.py`: real weights (concept 10)
+
+```
+"Qwen/Qwen3-0.6B" -> download once (Hugging Face cache) -> config.json + model.safetensors
+                  -> build Qwen3ForCausalLM on the GPU in bf16
+                  -> copy each checkpoint tensor into the parameter with the same name
+```
+
+| Name | Meaning | Example |
+|---|---|---|
+| `resolve_model_path(model)` | a local folder, or a repo id that is downloaded on first use | `"Qwen/Qwen3-0.6B"` |
+| `safetensors` | the file format of the weights: a name -> tensor table, read without running any code | `model.safetensors`, 311 tensors |
+| parameter name | where a tensor goes; ours match Hugging Face's exactly | `model.layers.0.self_attn.q_proj.weight` |
+| `lm_head.weight` | skipped when `tie_word_embeddings`: it is the same matrix as `model.embed_tokens.weight` | |
+
+**Checked against Hugging Face** (`tests/test_loader.py`): same 12-token
+prompt, every position's logits equal `transformers`' in float32 (within
+0.001). In bf16 on the GPU, the predicted tokens match.
+
 ---
 
 ## 4. The whole example, start to finish
