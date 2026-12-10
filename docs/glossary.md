@@ -633,6 +633,72 @@ why B's `k` already includes `kB5`.
 
 ---
 
+## 3d. `model.py`: the Qwen3 model (concept 9)
+
+One forward pass runs only **this step's new tokens**, all requests packed
+together (the same packing as `input_ids`). No batch dimension: every
+tensor is `[T, ...]`, `T` = number of new tokens (4 in the A/B batch).
+
+```
+input_ids [T] -> embed_tokens -> 28 x DecoderLayer -> norm -> hidden [T, 1024]
+hidden -> lm_head -> logits [T, 151936]     (one score per vocabulary token)
+```
+
+One `DecoderLayer`:
+
+```
+x = x + self_attn(input_layernorm(x))
+x = x + mlp(post_attention_layernorm(x))
+```
+
+Inside `self_attn`: `q_proj, k_proj, v_proj` -> `q_norm, k_norm` -> RoPE ->
+`attn(layer_idx, q, k, v)` (concept 8) -> `o_proj`.
+
+| Name | Meaning | Qwen3-0.6B |
+|---|---|---|
+| `ModelConfig` | the model's sizes, read from Hugging Face's `config.json` (`config.py`) | |
+| `hidden_size` | length of each token's hidden state | `1024` |
+| `num_attention_heads` | Q heads | `16` |
+| `num_key_value_heads` | K/V heads | `8` |
+| `head_dim` | numbers per head. **Not** `hidden_size / heads` in Qwen3: 16 x 128 = 2048 | `128` |
+| `intermediate_size` | width inside the MLP | `3072` |
+| `num_hidden_layers` | number of `DecoderLayer`s, each with its own KV cache | `28` |
+| `vocab_size` | number of tokens the model knows | `151936` |
+| `T` | number of new tokens in this step (all requests) | A/B: `4` |
+| `attn` | function `(layer_idx, q, k, v) -> out` that does concept 8 for this step; the model never touches the cache itself | `PrefillAttention` or `DecodeAttention` |
+| `positions` | each token's real position, used by RoPE | `[0, 1, 2, 5]` |
+| `logits` | score per vocabulary token for "what comes next" | `[T, 151936]` |
+
+### The pieces
+
+- **RMSNorm**: `x / sqrt(mean(x^2) + eps) * weight`. Keeps the numbers in a
+  steady range. Computed in float32.
+- **q_norm / k_norm**: the same RMSNorm on each head of `q` and `k` (a Qwen3
+  detail).
+- **RoPE** (`RotaryEmbedding`): rotates `q` and `k` by an angle that grows
+  with the token's position. Afterwards `q . k` depends only on the
+  **distance** between the two positions. That is why `positions` must be
+  real positions: B's new token is position `5`, not index `3` in the batch.
+  `cos`/`sin` for every position are computed once up front.
+- **MLP** (SwiGLU): `down_proj(silu(gate_proj(x)) * up_proj(x))`.
+- **tie_word_embeddings**: `lm_head` uses the same matrix as
+  `embed_tokens` (ids -> vectors, and vectors -> scores).
+
+### Two attention functions (`attention.py`)
+
+| | used when | how |
+|---|---|---|
+| `PrefillAttention` | any mix of prefills, chunks, decodes | `paged_attention`: loop over requests |
+| `DecodeAttention` | **every** request has exactly 1 new token | `decode_attention`: all requests at once, fixed shapes |
+
+`decode_attention` inputs are tensors, padded to fixed sizes:
+- `block_tables`: `[B, max_blocks]`, short tables padded with block `0`
+  (the null block). A/B decoding: `[[7, 0], [2, 9]]`.
+- `seq_lens`: `[B]`; positions `>= seq_len` are masked out.
+- Fixed shapes mean the same CUDA graph can be replayed every step (concept 13).
+
+---
+
 ## 4. The whole example, start to finish
 
 ```

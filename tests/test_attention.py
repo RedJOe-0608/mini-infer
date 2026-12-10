@@ -150,3 +150,33 @@ def test_paged_attention_a_and_b_in_one_batch():
     assert out.shape == (4, num_heads, head_dim)
     torch.testing.assert_close(out[0:3], textbook(qA, kA, vA))      # A
     torch.testing.assert_close(out[3:4], textbook(qB, kB, vB)[5:])  # B, position 5
+
+
+def test_decode_attention_matches_paged_attention_with_padding():
+    """Two decoding requests plus one padding entry (block table of block 0s,
+    seq_len 1, writes to null slot 0): the real requests' outputs must equal
+    the general paged_attention path."""
+    import torch
+
+    from mini_infer.attention import decode_attention, paged_attention
+
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_dim, block_size = 4, 2, 8, 4
+    shape = (10, block_size, num_kv_heads, head_dim)
+    k_cache, v_cache = torch.randn(shape), torch.randn(shape)  # old tokens already in the cache
+
+    a = Request("A", [1] * 3); a.num_computed_tokens = 2; a.block_ids = [7]      # decodes position 2
+    b = Request("B", [1] * 6); b.num_computed_tokens = 5; b.block_ids = [2, 9]   # decodes position 5
+    meta = build_attention_metadata([ScheduledRequest(a, 1), ScheduledRequest(b, 1)], block_size)
+
+    q = torch.randn(3, num_heads, head_dim)  # third entry is padding
+    k_new, v_new = torch.randn(3, num_kv_heads, head_dim), torch.randn(3, num_kv_heads, head_dim)
+
+    expected = paged_attention(q[:2], k_new[:2], v_new[:2], k_cache.clone(), v_cache.clone(), meta)
+    got = decode_attention(
+        q, k_new, v_new, k_cache, v_cache,
+        slot_mapping=torch.tensor(meta.slot_mapping + [0]),
+        block_tables=torch.tensor([[7, 0], [2, 9], [0, 0]]),
+        seq_lens=torch.tensor(meta.seq_lens + [1]),
+    )
+    torch.testing.assert_close(got[:2], expected)
